@@ -58,6 +58,9 @@ public final class RemoteWorldgenManager {
 	private final ThreadPoolExecutor validationExecutor;
 	private final BoundedRemotePreparation<RemoteDensityValidator.Prepared, TerrainDensityResult> preparation;
 	private final RemotePipelineOptions pipelineOptions = RemotePipelineOptions.current();
+	private final boolean placementEnabled = RemotePipelineOptions.terrainPlacement() && !pipelineOptions.readySurfaceOnly();
+	private final Map<CompleteAuditContext, TerrainPlacement> placements = new java.util.HashMap<>();
+	private final java.util.concurrent.atomic.AtomicInteger localTerrainInFlight = new java.util.concurrent.atomic.AtomicInteger();
 	private final int prefetchLookahead = RemotePipelineOptions.prefetchLookahead();
 	private final int ownerWindow = RemotePipelineOptions.ownerWindow();
 	private final GenerationPrefetchQueue generationCandidates;
@@ -118,7 +121,8 @@ public final class RemoteWorldgenManager {
 		this.coordinator = new RemoteJobCoordinator(config, sender);
 		this.resultCache = new RemoteDensityResultCache(config.cacheEntries(), config.jobTimeout().toNanos());
 		this.startedTerrain = new StartedTerrain<>(16_384, config.jobTimeout().toNanos());
-		this.generationCandidates = new GenerationPrefetchQueue(RemotePipelineOptions.prefetchCapacity(config.maxInFlightJobs()));
+		this.generationCandidates = new GenerationPrefetchQueue(RemotePipelineOptions.prefetchCapacity(config.maxInFlightJobs()),
+			placementEnabled && io.github.genichimaruo.worldgenassist.common.CompleteTerrainMode.requested());
 		this.prefetchHintRetentionNanos = RemotePipelineOptions.prefetchHintNanos(config.jobTimeout());
 		this.queuedTerrain = new QueuedTerrainAdmission<>(config.maxInFlightJobs());
 		WorldgenAssist.LOGGER.info("[CAWG] prefetch.policy lookahead={} capacity={} hint_retention_ms={} dispatch_limit={}", prefetchLookahead,
@@ -656,6 +660,11 @@ public final class RemoteWorldgenManager {
 		var settings = context.settings().unwrapKey().orElseThrow().identifier();
 		var key = createCacheKey(owner, level, pos, fingerprint, settings, context.noise(),
 			io.github.genichimaruo.worldgenassist.common.SurfaceDensityData.selectedKind(settings, context.settings().value()), context.shaping());
+		if (candidate != null) {
+			var placement = placementFor(key);
+			if (placement != null && !placement.shouldPrefetch(candidate.hintIndex(),
+				(System.nanoTime() - candidate.observedNanos()) / 1_000_000.0, localTerrainInFlight.get())) return true;
+		}
 		return submitPreparedAhead(context, key, source, reserveForDemand,
 			candidate == null ? "prediction" : candidate.dependencyTask() ? "task_dependency" : candidate.earlyTask() ? "task" : "loaded",
 			candidate == null ? 0L : candidate.observedNanos());
@@ -874,7 +883,12 @@ public final class RemoteWorldgenManager {
 							remote.job().identity().jobId(), audit.requiresFullAudit(), density.densityCount(),
 							density.hasPeerVerification() ? "peer" : "server");
 					}
-					if (currentCacheKey(key)) demandWait.recordReady(remote.ownerId(), System.nanoTime() - started);
+					if (currentCacheKey(key)) {
+						long elapsed = System.nanoTime() - started;
+						demandWait.recordReady(remote.ownerId(), elapsed);
+						var placement = placementFor(key);
+						if (placement != null) placement.recordReady(!source.equals("remote"), elapsed / 1_000_000.0);
+					}
 				}
 				return completeTerrain && audit.requiresFullAudit()
 					? prepared.authorizeAuditedCenterBiomes(density, () -> currentCacheKey(key)) : density;
@@ -923,6 +937,26 @@ public final class RemoteWorldgenManager {
 	}
 	static CompleteAuditContext auditContext(RemoteDensityResultCache.Key key) {
 		return new CompleteAuditContext(key.ownerId(), key.ownerGeneration(), key.generation(), key.dimension(), key.contextFingerprint());
+	}
+
+	private TerrainPlacement placementFor(RemoteDensityResultCache.Key key) {
+		if (!placementEnabled || key.workKind() != io.github.genichimaruo.worldgenassist.common.TerrainWorkKind.COMPLETE_TERRAIN
+			|| (!pipelineOptions.prefetch() && !pipelineOptions.prepareValidation())) return null;
+		synchronized (resultStateLock) {
+			return currentCacheKey(key) ? placements.computeIfAbsent(auditContext(key), ignored -> new TerrainPlacement()) : null;
+		}
+	}
+
+	private CompletableFuture<ChunkAccess> runLocalTerrain(TerrainPlacement placement, Supplier<CompletableFuture<ChunkAccess>> local) {
+		if (placement == null) return invokeFallback(local);
+		int inFlight = localTerrainInFlight.getAndIncrement();
+		long start = System.nanoTime();
+		var generated = invokeFallback(local);
+		generated.whenComplete((chunk, error) -> {
+			localTerrainInFlight.decrementAndGet();
+			if (error == null) placement.recordLocal(inFlight, (System.nanoTime() - start) / 1_000_000.0);
+		});
+		return generated;
 	}
 	private PeerOffer peerOffer(RemoteDensityResultCache.Key primary) {
 		if (!peerVerification || !currentCacheKey(primary) || !completeAudits.trusted(auditContext(primary))
@@ -995,16 +1029,22 @@ public final class RemoteWorldgenManager {
 	}
 
 	private CompletableFuture<TerrainDensityResult> awaitDemand(CompletableFuture<TerrainDensityResult> prepared,
-		UUID owner, TerrainDensityJob job, RemoteDensityResultCache.Key key, long requestStarted) {
+		UUID owner, TerrainDensityJob job, RemoteDensityResultCache.Key key, long requestStarted,
+		long placementBudget, TerrainPlacement placement, boolean speculative) {
 		boolean baseline = !pipelineOptions.prefetch() && !pipelineOptions.prepareValidation();
 		long base = baseline ? config.jobTimeout().toMillis() : pipelineOptions.demandWaitMillis();
 		boolean adaptive = !baseline && pipelineOptions.adaptiveDemandWait();
+		if (placement != null) {
+			base = placementBudget;
+			adaptive = false;
+		}
 		trace("[CAWG] demand.wait id={} adaptive={} budget_ms={} maximum_ms={}",
 			job.identity().jobId(), adaptive, demandWait.initialMillis(owner, requestStarted, base, adaptive),
 			adaptive ? AdaptiveDemandWait.maximumMillis(base) : base);
 		return demandWait.await(owner, requestStarted, base, adaptive, prepared,
 			() -> transferMetrics.containsKey(job.identity().jobId()), () -> {
 				demandWaitExpired.increment();
+				if (placement != null) placement.recordTimeout(speculative);
 				prepared.cancel(false);
 				coordinator.cancelJob(owner, job.identity());
 				resultCache.remove(key);
@@ -1025,6 +1065,7 @@ public final class RemoteWorldgenManager {
 			completeAuditComputers.clear();
 			prefetchDispatchQueued.set(null);
 			demandWait.clear();
+			placements.clear();
 			cached = resultCache.clear();
 			startedTerrain.clear();
 			queuedTerrain.clear();
@@ -1217,8 +1258,9 @@ public final class RemoteWorldgenManager {
 		ChunkAccess chunk,
 		Supplier<CompletableFuture<ChunkAccess>> localFallback
 	) {
-		generationCandidates.remove(new GenerationPrefetchQueue.Position(context.level().dimension().identifier(),
-			chunk.getPos().x(), chunk.getPos().z()));
+		var position = new GenerationPrefetchQueue.Position(context.level().dimension().identifier(), chunk.getPos().x(), chunk.getPos().z());
+		var observation = placementEnabled ? generationCandidates.takeObservation(position) : null;
+		generationCandidates.remove(position);
 		if (!config.remoteExecutionEnabled()) {
 			return invokeFallback(localFallback);
 		}
@@ -1238,6 +1280,9 @@ public final class RemoteWorldgenManager {
 		Optional<RemoteJobCoordinator.Submission> submission;
 		RemoteDensityResultCache.Key cacheKey;
 		RemoteDensityResultCache.Key dispatchKey = null;
+		TerrainPlacement placement;
+		long placementBudget;
+		long decisionNanos;
 		long startedNanos = System.nanoTime();
 		BoundedRemotePreparation<RemoteDensityValidator.Prepared, TerrainDensityResult>.Ticket ticket = null;
 		try {
@@ -1257,6 +1302,12 @@ public final class RemoteWorldgenManager {
 				eligibleContext.shaping()
 			);
 			if (!cacheKey.shaping().empty()) discardIncompatibleShaping(cacheKey);
+			placement = placementFor(cacheKey);
+			if (placement != null && observation != null && observation.generation() == cacheKey.generation()
+				&& observation.owner().equals(cacheKey.ownerId()) && observation.ownerGeneration() == cacheKey.ownerGeneration()
+				&& observation.expires() > startedNanos) {
+				placement.recordLead(observation.hintIndex(), (startedNanos - observation.observedNanos()) / 1_000_000.0);
+			}
 			AheadAvailability ahead = availableAhead(cacheKey);
 			Optional<TerrainDensityResult> cached = ahead.cached();
 			if (cached.isPresent()) {
@@ -1279,6 +1330,20 @@ public final class RemoteWorldgenManager {
 				&& pipelineOptions.readySurfaceOnly() && pipelineOptions.prefetch()) {
 				return generateWithReadySurface(chunk, cacheKey, demand, eligibleContext, localFallback, startedNanos);
 			}
+			decisionNanos = System.nanoTime();
+			long maximum = pipelineOptions.adaptiveDemandWait() ? AdaptiveDemandWait.maximumMillis(pipelineOptions.demandWaitMillis())
+				: pipelineOptions.demandWaitMillis();
+			placementBudget = placement == null ? 0 : placement.waitMillis(prediction != null,
+				prediction == null ? 0 : (decisionNanos - prediction.startedNanos()) / 1_000_000.0,
+				localTerrainInFlight.get(), maximum);
+			if (placement != null) {
+				trace("[CAWG] terrain.placement owner={} chunk={},{} pending={} wait_ms={} local_in_flight={}",
+					demand.ownerId(), cacheKey.chunkX(), cacheKey.chunkZ(), prediction != null, placementBudget, localTerrainInFlight.get());
+				if (placementBudget == 0 && (prediction == null || !prediction.result().isDone())) {
+					if (prediction != null) cancelAhead(cacheKey, prediction);
+					return runLocalTerrain(placement, localFallback);
+				}
+			}
 			if (prediction != null) {
 				trace(
 					"[CAWG] prediction.join id={} owner={} chunk={},{}",
@@ -1287,10 +1352,11 @@ public final class RemoteWorldgenManager {
 					cacheKey.chunkX(),
 					cacheKey.chunkZ()
 				);
-				return awaitDemand(prediction.result(), prediction.ownerId(), prediction.job(), cacheKey, prediction.startedNanos()).handle((result, error) -> {
+				return awaitDemand(prediction.result(), prediction.ownerId(), prediction.job(), cacheKey, prediction.startedNanos(),
+					placementBudget, placement, true).handle((result, error) -> {
 					if (error != null) {
 						cancelAhead(cacheKey, prediction);
-						return invokeFallback(localFallback);
+						return runLocalTerrain(placement, localFallback);
 					}
 					resultCache.remove(cacheKey);
 					prefetchUsed.increment();
@@ -1307,16 +1373,16 @@ public final class RemoteWorldgenManager {
 					);
 				}).thenCompose(future -> future);
 			}
-			if (pipelineOptions.adaptiveDemandWait() && (pipelineOptions.prefetch() || pipelineOptions.prepareValidation())
+			if (placement == null && pipelineOptions.adaptiveDemandWait() && (pipelineOptions.prefetch() || pipelineOptions.prepareValidation())
 				&& !demandWait.shouldSubmitDirect(demand.ownerId(), pipelineOptions.demandWaitMillis(), hasAheadWork(demand.ownerId()))) {
 				trace("[CAWG] demand.local chunk={},{} reason=latency_budget owner={}",
 					chunk.getPos().x(), chunk.getPos().z(), demand.ownerId());
 				return invokeFallback(localFallback);
 			}
-			if (!dispatching.add(cacheKey)) return invokeFallback(localFallback);
+			if (!dispatching.add(cacheKey)) return runLocalTerrain(placement, localFallback);
 			dispatchKey = cacheKey;
 			ticket = preparation.reserve(demand.ownerId(), Math.max(1, coordinator.ownerJobLimit(demand.ownerId())));
-			if (ticket == null) { dispatching.remove(cacheKey); noCapacityFallbacks.increment(); return invokeFallback(localFallback); }
+			if (ticket == null) { dispatching.remove(cacheKey); noCapacityFallbacks.increment(); return runLocalTerrain(placement, localFallback); }
 			// Original TERRAIN dependencies are already generated. Copy outside coordinator/result locks;
 			// no holder lookup, new generation task, ticket, mutable container or late network-side world access.
 			var biomeInputs=authoritativeBiomeInputs && cacheKey.workKind()==io.github.genichimaruo.worldgenassist.common.TerrainWorkKind.COMPLETE_TERRAIN
@@ -1345,7 +1411,7 @@ public final class RemoteWorldgenManager {
 		if (submission.isEmpty()) {
 			if (ticket != null) ticket.cancel();
 			noCapacityFallbacks.increment();
-			return invokeFallback(localFallback);
+			return runLocalTerrain(placement, localFallback);
 		}
 
 		RemoteJobCoordinator.Submission remote = submission.get();
@@ -1369,7 +1435,9 @@ public final class RemoteWorldgenManager {
 		var validated = prepareValidation(remote, cacheKey, eligibleContext.level(), eligibleContext.settings().value(),
 			eligibleContext.noise(), ticket, "remote", startedNanos);
 		RemoteDensityResultCache.Key applicationKey = cacheKey;
-		return awaitDemand(validated, remote.ownerId(), remote.job(), applicationKey, startedNanos).handle((result, error) -> {
+		long remainingBudget = Math.max(1, placementBudget - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - decisionNanos));
+		return awaitDemand(validated, remote.ownerId(), remote.job(), applicationKey, startedNanos,
+			remainingBudget, placement, false).handle((result, error) -> {
 			if (error != null) {
 				WorldgenAssist.LOGGER.info(
 					"[CAWG] job.fallback_local id={} chunk={},{} reason={}",
@@ -1378,7 +1446,7 @@ public final class RemoteWorldgenManager {
 					remote.job().identity().chunkZ(),
 					rootCause(error).getClass().getSimpleName()
 				);
-				return invokeFallback(localFallback);
+				return runLocalTerrain(placement, localFallback);
 			}
 			return applyRemoteDensity(
 				chunk,
@@ -1548,6 +1616,7 @@ public final class RemoteWorldgenManager {
 			queuedTerrain.removeOwner(ownerId);
 			startedTerrain.removeMatching(key->ownerId.equals(key.ownerId()));
 			demandWait.removeOwner(ownerId);
+			placements.keySet().removeIf(context -> ownerId.equals(context.owner()));
 			predictedJobs.keySet().removeIf(key -> ownerId.equals(key.ownerId()));
 			demands = demands.stream().filter(demand -> !ownerId.equals(demand.ownerId())).toList();
 		}
@@ -1636,10 +1705,12 @@ public final class RemoteWorldgenManager {
 			// density volume would only consume memory. Prediction owns cache writes.
 			if (source.equals("remote")) logResultReceived(job, result, metrics, startedNanos, source);
 			long applyStartedNanos = System.nanoTime();
+			var placement = placementFor(cacheKey);
 			CompletableFuture<ChunkAccess> applied = invokeFallback(localFallback);
 			return applied.whenComplete((generated, error) -> {
 				target.worldgenAssist$clearRemoteDensity(job.identity().jobId());
 				if (error == null) {
+					if (placement != null) placement.recordApply((System.nanoTime() - applyStartedNanos) / 1_000_000.0);
 					if (ownerId != null && source.equals("remote")) coordinator.recordValidated(ownerId);
 					WorldgenAssist.LOGGER.info(
 						"[CAWG] job.complete id={} source={} apply_ms={} total_ms={} work_kind={} remote_samples={} grid_samples={} decision_samples={}",

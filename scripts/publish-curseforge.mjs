@@ -7,22 +7,26 @@ const loaders = ['fabric', 'forge', 'neoforge'];
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 export function releasePlan(release, tag) {
-  const match = /^v(?<version>\d+\.\d+\.\d+(?:-(?<stage>alpha|beta|rc)\.\d+)?\+mc(?<minecraft>\d+\.\d+(?:\.\d+)?))$/.exec(tag);
+  const match = /^v(?<version>\d+\.\d+\.\d+(?:-(?<stage>alpha|beta|rc)\.\d+(?<dev>-dev\.\d+)?)?\+mc(?<minecraft>\d+\.\d+(?:\.\d+)?))$/.exec(tag);
   if (!match || release.tag_name !== tag || release.draft || !release.published_at) {
     throw new Error('A published, versioned Worldgen Assist release is required');
   }
-  const { version, stage, minecraft } = match.groups;
-  const type = stage === 'alpha' ? 'alpha' : stage ? 'beta' : 'release';
+  const { version, stage, dev, minecraft } = match.groups;
+  const type = dev || stage === 'alpha' ? 'alpha' : stage ? 'beta' : 'release';
   if (Boolean(release.prerelease) !== (type !== 'release')) throw new Error('Tag and GitHub prerelease status disagree');
   const find = name => {
     const matches = release.assets.filter(asset => asset.name === name && asset.state === 'uploaded');
     if (matches.length !== 1) throw new Error(`Missing or ambiguous release asset: ${name}`);
     return matches[0];
   };
+  const jarStem = loader => `worldgen-assist${loader === 'fabric' ? '' : '-' + loader}-${version}`;
+  const nativeSuffix = '-native-windows-x86_64.jar';
+  const native = release.assets.some(asset => loaders.some(loader => asset.name === jarStem(loader) + nativeSuffix));
   return {
+    native,
     version, minecraft, type, changelog: release.body || '',
     checksums: find('SHA256SUMS.txt'),
-    files: loaders.map(loader => ({ loader, asset: find(`worldgen-assist${loader === 'fabric' ? '' : '-' + loader}-${version}.jar`) })),
+    files: loaders.map(loader => ({ loader, asset: find(jarStem(loader) + (native ? nativeSuffix : '.jar')) })),
   };
 }
 
@@ -117,7 +121,7 @@ export async function publishRelease({ repository, tag, projectId, token, github
   for (const file of plan.files) {
     file.metadata = {
       changelog: plan.changelog, changelogType: 'markdown',
-      displayName: `Worldgen Assist ${plan.version} (${file.loader})`,
+      displayName: `Worldgen Assist ${plan.version} (${file.loader}${plan.native ? ', Windows x64 Rust' : ''})`,
       gameVersions: [...common, versionId(file.loader === 'neoforge' ? 'NeoForge' : file.loader)],
       releaseType: plan.type, isMarkedForManualRelease: false,
       ...(file.loader === 'fabric' ? { relations: { projects: [{ slug: 'fabric-api', type: 'requiredDependency' }] } } : {}),

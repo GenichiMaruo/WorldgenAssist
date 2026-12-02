@@ -2,6 +2,17 @@
 
 [English](INSTALL.md) | [日本語](INSTALL.ja.md) · [Overview](../README.md)
 
+## Minecraft 26.3 Rust development build
+
+For `0.1.0-beta.2-dev.2+mc26.3`, use Java 25 and the loader versions listed
+below. Replace the Worldgen Assist JAR on the server and participating clients
+with the file for their loader ending in `-native-windows-x86_64.jar`.
+The Windows x64 server loads the bundled Rust library on first use in the
+complete-terrain profile. Other platforms use Java. Operators can select Java
+on Windows by adding `-Dworldgen_assist.rust_terrain=false` and restarting.
+Remote assistance is opt-in. Only enable complete-terrain delegation for trusted
+players who may know the world seed.
+
 ## Minecraft 26.3 beta.1
 
 Use Minecraft **26.3**, Java **25** (tested 25.0.4), and Fabric **0.19.5**

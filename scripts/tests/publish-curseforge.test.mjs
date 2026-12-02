@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { publishRelease } from '../publish-curseforge.mjs';
 
-function fixture({ stage = 'alpha', corrupt = false, missingVersion = false, missingEnvironment = false, redirectOutsideCF = false, typeName = '26.3' } = {}) {
+function fixture({ stage = 'alpha', dev = false, nativeLoaders = [], corrupt = false, missingVersion = false, missingEnvironment = false, redirectOutsideCF = false, typeName = '26.3' } = {}) {
   const repository = 'GenichiMaruo/WorldgenAssist';
-  const version = `0.1.0${stage ? '-' + stage + '.5' : ''}+mc26.3`;
+  const version = `0.1.0${stage ? '-' + stage + '.5' : ''}${dev ? '-dev.2' : ''}+mc26.3`;
   const tag = 'v' + version;
   const bytes = new Map(['fabric', 'forge', 'neoforge'].map(loader => [
-    `worldgen-assist${loader === 'fabric' ? '' : '-' + loader}-${version}.jar`, Buffer.from(`verified-${loader}-jar`),
+    `worldgen-assist${loader === 'fabric' ? '' : '-' + loader}-${version}${nativeLoaders.includes(loader) ? '-native-windows-x86_64' : ''}.jar`, Buffer.from(`verified-${loader}-jar`),
   ]));
   const sums = [...bytes].map(([name, value]) => `${createHash('sha256').update(value).digest('hex')}  ${name}`).join('\n');
   bytes.set('SHA256SUMS.txt', Buffer.from(sums + '\n'));
@@ -67,6 +67,20 @@ test('checksum, Minecraft or environment metadata failure blocks all uploads, in
     await assert.rejects(publishRelease({ ...state.options, loader: 'fabric' }), /Checksum mismatch|version label unavailable/);
     assert.equal(state.posted.length, 0);
   }
+});
+
+test('a native development release uploads only matching Rust JARs as alpha', async () => {
+  const state = fixture({ stage: 'beta', dev: true, nativeLoaders: ['fabric', 'forge', 'neoforge'] });
+  await publishRelease(state.options);
+  assert.equal(state.posted.length, 3);
+  for (const { file, metadata } of state.posted) {
+    assert.match(file.name, /-native-windows-x86_64\.jar$/);
+    assert.equal(metadata.releaseType, 'alpha');
+    assert.match(metadata.displayName, /Windows x64 Rust/);
+  }
+  const incomplete = fixture({ stage: 'beta', dev: true, nativeLoaders: ['fabric', 'forge'] });
+  await assert.rejects(publishRelease(incomplete.options), /Missing or ambiguous release asset/);
+  assert.equal(incomplete.posted.length, 0);
 });
 
 test('check mode never uploads, retains alpha/beta/release classification, and excludes secrets from its report', async () => {

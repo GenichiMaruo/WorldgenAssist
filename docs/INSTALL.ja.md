@@ -2,6 +2,16 @@
 
 [English](INSTALL.md) | [日本語](INSTALL.ja.md) · [MOD の概要](../README.ja.md)
 
+## Minecraft 26.3 Rust開発版
+
+`0.1.0-beta.2-dev.2+mc26.3` はJava 25と下記のローダーに対応しています。
+サーバーと参加クライアントの既存JARを、各ローダー用の
+`-native-windows-x86_64.jar` に置き換えてください。Windows x64のサーバーでは
+完全地形委譲の初回使用時に同梱DLLを読み込みます。他の環境ではJavaで処理します。
+WindowsでもJVM引数に `-Dworldgen_assist.rust_terrain=false` を追加して再起動すると
+Java版を使用できます。分散処理は初期状態で無効です。完全地形委譲は、
+ワールドシードを共有してよい参加者に限って有効にしてください。
+
 ## Minecraft 26.3 beta.1
 
 Minecraft **26.3**、Java **25**（検証25.0.4）と、Fabric **0.19.5** +

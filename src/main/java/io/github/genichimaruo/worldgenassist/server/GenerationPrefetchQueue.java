@@ -15,6 +15,9 @@ import net.minecraft.resources.Identifier;
 final class GenerationPrefetchQueue {
 	static final int MAX_CAPACITY = 16_384;
 	private final int capacity;
+	private final boolean measureLead;
+	// Keep a bounded coordinate sample after dispatch, including observations whose result arrives early.
+	private final LinkedHashMap<Position, Candidate> observations = new LinkedHashMap<>();
 	private final Map<Position, Entry> entries = new LinkedHashMap<>();
 	private final Map<UUID, OwnerIndex> owners = new LinkedHashMap<>();
 	private final TreeMap<Expiry, Entry> expiry = new TreeMap<>();
@@ -26,8 +29,12 @@ final class GenerationPrefetchQueue {
 	private int cachedLookahead, cachedLimit;
 	private long cachedAt, cachedUntil;
 	GenerationPrefetchQueue(int capacity) {
+		this(capacity, false);
+	}
+	GenerationPrefetchQueue(int capacity, boolean measureLead) {
 		if (capacity < 0 || capacity > MAX_CAPACITY) throw new IllegalArgumentException("Candidate capacity must be 0..16384");
 		this.capacity = capacity;
+		this.measureLead = measureLead;
 	}
 
 	/** A hint from an existing Minecraft task; null means disk load is not known yet.
@@ -68,6 +75,14 @@ final class GenerationPrefetchQueue {
 		Entry entry = new Entry(new Candidate(position, owner.ownerId(), generation, ownerGeneration, expires,
 			System.nanoTime(),earlyTask,dependencyTask), sequence++, owner);
 		entries.put(position, entry);
+		if (measureLead && ((x * 31 + z) & 15) == 0) {
+			var prior = observations.get(position);
+			if (prior == null || prior.expires() <= entry.candidate.observedNanos()
+				|| !prior.owner().equals(owner.ownerId()) || prior.ownerGeneration() != ownerGeneration) {
+				observations.put(position, entry.candidate);
+				if (observations.size() > Math.min(capacity, 1024)) observations.pollFirstEntry();
+			}
+		}
 		ownerIndex.nearest.put(entry.rank, entry);
 		expiry.put(entry.expiry, entry);
 		pendingValidation.add(entry);
@@ -139,14 +154,17 @@ final class GenerationPrefetchQueue {
 		Entry entry = entries.get(candidate.position()); return entry != null && entry.candidate == candidate;
 	}
 	synchronized void removeOwner(UUID owner) {
+		observations.values().removeIf(candidate -> candidate.owner().equals(owner));
 		OwnerIndex index = owners.get(owner);
 		if (index != null) for (Entry entry : List.copyOf(index.nearest.values())) remove(entry.candidate.position());
 	}
 	synchronized void clear() {
+		observations.clear();
 		entries.clear(); owners.clear(); expiry.clear(); pendingValidation.clear();
 		cachedOrder = null; validatedDemands = null; sequence = 0;
 	}
 	synchronized int size() { return entries.size(); }
+	synchronized Candidate takeObservation(Position position) { return observations.remove(position); }
 	private record Rank(long distance, long sequence) implements Comparable<Rank> {
 		public int compareTo(Rank other) { int order = Long.compare(distance, other.distance); return order != 0 ? order : Long.compare(sequence, other.sequence); }
 	}
@@ -185,5 +203,7 @@ final class GenerationPrefetchQueue {
 	}
 	record Position(Identifier dimension, int x, int z) { }
 	record Candidate(Position position, UUID owner, long generation, long ownerGeneration, long expires,
-		long observedNanos,boolean earlyTask,boolean dependencyTask) { }
+		long observedNanos,boolean earlyTask,boolean dependencyTask) {
+		int hintIndex() { return dependencyTask ? 2 : earlyTask ? 1 : 0; }
+	}
 }

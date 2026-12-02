@@ -1,0 +1,65 @@
+// Build an additional host-specific distribution; the ordinary jar stays portable.
+def fabric = project.name == 'worldgen-assist'
+def crate = file(fabric ? 'native/terrain' : '../../native/terrain')
+def targetDir = layout.buildDirectory.dir('rust-terrain')
+def osName = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+def os = osName.startsWith('windows') ? 'windows' : osName.startsWith('linux') ? 'linux' : osName.startsWith('mac') ? 'macos' : null
+def arch = ['amd64':'x86_64', 'x86_64':'x86_64', 'arm64':'aarch64', 'aarch64':'aarch64'][System.getProperty('os.arch')]
+def filename = System.mapLibraryName('worldgen_assist_terrain')
+def cargo = providers.gradleProperty('cargoExecutable').getOrElse('cargo')
+def hostTriple = providers.provider {
+    if (!os || !arch) throw new GradleException('Unsupported native terrain platform')
+    def line = providers.exec { commandLine cargo, '-vV' }.standardOutput.asText.get().readLines().find { it.startsWith('host: ') }
+    if (!line) throw new GradleException('Cargo host target missing')
+    def triple = line.substring(6).trim()
+    if (!triple.startsWith(arch + '-') || !triple.contains([windows:'windows',linux:'linux',macos:'darwin'][os]))
+        throw new GradleException("Cargo host ${triple} differs from the JVM platform ${os}-${arch}")
+    triple
+}
+def library = targetDir.zip(hostTriple) { dir, triple -> dir.file("${triple}/release/${filename}") }
+def compileNative = tasks.register('compileTerrainRust', Exec) {
+    inputs.files(fileTree(crate) { include 'Cargo.toml', 'Cargo.lock', 'src/**/*.rs' })
+    outputs.file(library)
+    workingDir crate
+    doFirst {
+        commandLine cargo, 'build', '--offline', '--locked', '--release', '--target', hostTriple.get(),
+            '--target-dir', targetDir.get().asFile.absolutePath
+    }
+}
+def distribution = tasks.named('jar', Jar)
+tasks.register('nativeJar', Jar) {
+    dependsOn compileNative, distribution
+    archiveClassifier = "native-${os}-${arch}"
+    def base = distribution.flatMap { it.archiveFile }
+    from({ zipTree(base.get()) }) { exclude 'META-INF/MANIFEST.MF' }
+    manifest.from({ zipTree(base.get()).matching { include 'META-INF/MANIFEST.MF' }.singleFile })
+    from(library) { into "natives/${os}-${arch}" }
+}
+if (fabric) {
+    def resources = tasks.register('stageTerrainRustForTest', Sync) {
+        dependsOn compileNative
+        from(library) { into "natives/${os}-${arch}" }
+        into layout.buildDirectory.dir('native-test-resources')
+    }
+    tasks.register('testNativeTerrain', Test) {
+        dependsOn resources, tasks.named('testClasses')
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath + files(resources)
+        useJUnitPlatform()
+        jvmArgs '--enable-native-access=ALL-UNNAMED'
+        systemProperty 'worldgen_assist.test_native_terrain', 'true'
+        filter {
+            includeTestsMatching '*NativeTerrainPacking263Test'
+            includeTestsMatching '*CompleteTerrainApply263Test'
+        }
+    }
+    tasks.register('benchmarkTerrainPacking', JavaExec) {
+        dependsOn resources, tasks.named('testClasses')
+        classpath = sourceSets.test.runtimeClasspath + files(resources)
+        mainClass = 'io.github.genichimaruo.worldgenassist.common.TerrainPackingTiming'
+        jvmArgs '--enable-native-access=ALL-UNNAMED'
+        minHeapSize = '512m'
+        maxHeapSize = '512m'
+        systemProperty 'worldgen_assist.rust_terrain', providers.gradleProperty('rustTerrain').getOrElse('true')
+    }
+}

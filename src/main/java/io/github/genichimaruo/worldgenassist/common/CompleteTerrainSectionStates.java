@@ -29,18 +29,26 @@ public final class CompleteTerrainSectionStates {
 		Strategy<BlockState> strategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
 		byte[][] packed = new byte[data.height() / 16][];
 		// Original SimpleBitStorage copies the indices before the next section.
-		int[] ids = new int[4096], codes = new int[states.length];
+		var nativeData = data.packNative(states.length);
+		int[] ids = nativeData == null ? new int[4096] : null;
+		int[] codes = nativeData == null ? new int[states.length] : null;
 		List<BlockState> entries = new ArrayList<>(states.length);
 		for (int section = 0; section < packed.length; section++) {
-			Arrays.fill(codes, -1); entries.clear();
-			for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
-				int code = data.choice((z * 16 + x) * data.height() + section * 16 + y);
-				if (codes[code] < 0) { codes[code] = entries.size(); entries.add(states[code]); }
-				ids[strategy.getIndex(x, y, z)] = codes[code];
+			entries.clear();
+			if (nativeData != null) {
+				for (int i = 0; i < nativeData.size(section); i++) entries.add(states[nativeData.code(section, i)]);
+			} else {
+				Arrays.fill(codes, -1);
+				for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
+					int code = data.choice((z * 16 + x) * data.height() + section * 16 + y);
+					if (codes[code] < 0) { codes[code] = entries.size(); entries.add(states[code]); }
+					ids[strategy.getIndex(x, y, z)] = codes[code];
+				}
 			}
 			int bits = entries.size() == 1 ? 0 : Math.max(4, Mth.ceillog2(entries.size()));
 			var storage = bits == 0 ? Optional.<java.util.stream.LongStream>empty()
-				: Optional.of(Arrays.stream(new SimpleBitStorage(bits, 4096, ids).getRaw()));
+				: Optional.of(nativeData != null ? nativeData.storage(section, bits)
+					: Arrays.stream(new SimpleBitStorage(bits, 4096, ids).getRaw()));
 			var container = PalettedContainer.unpack(strategy,
 				new PalettedContainerRO.PackedData<>(List.copyOf(entries), storage, bits)).getOrThrow();
 			var buffer = new FriendlyByteBuf(Unpooled.buffer(container.getSerializedSize()));

@@ -1,5 +1,12 @@
 # Mixin Targets
 
+Beta.2-dev.2 reuses the existing complete-terrain application hook on 26.3.
+The Rust call sits in `CompleteTerrainSectionStates.prepare`, before section
+preflight and application. The generated `Strategy` uses x, z, y in increasing
+bit significance for a block index. `SimpleBitStorage` stores floor(64 / bits)
+indices per long, starting at its low bits. The Rust parity test compares both
+palette insertion order and every used long at the 4/5/6-bit transitions.
+
 ## Beta.1 two-client stability observations
 
 The two unshipped client input hooks were used for the exploratory flight.

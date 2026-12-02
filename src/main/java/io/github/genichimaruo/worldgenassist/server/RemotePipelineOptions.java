@@ -11,8 +11,10 @@ record RemotePipelineOptions(boolean prefetch, boolean prepareValidation, long d
 		long milliseconds = wait == null ? 100L : Long.parseLong(wait);
 		if (milliseconds < 5 || milliseconds > 1000) throw new IllegalArgumentException("demand_wait_ms must be 5..1000");
 		return new RemotePipelineOptions(flag("prefetch", true), flag("prepare_validation", true), milliseconds,
-			flag("adaptive_demand_wait", true), flag("ready_surface_only", true));
+			flag("adaptive_demand_wait", true), flag("ready_surface_only",
+				!(terrainPlacement() && io.github.genichimaruo.worldgenassist.common.CompleteTerrainMode.requested())));
 	}
+	static boolean terrainPlacement() { return flag("terrain_placement", true); }
 	static int prefetchLookahead() {
 		String configured = value("prefetch_lookahead");
 		int count = configured == null ? 0 : Integer.parseInt(configured);
