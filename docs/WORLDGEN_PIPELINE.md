@@ -1,5 +1,121 @@
 # World Generation Pipeline Notes
 
+## Beta.2-dev.2 Rust terrain packing (Minecraft 26.3)
+
+On the server, the complete-terrain path converts each accepted column-major
+volume into section-local palettes and packed block indices. The native JAR
+calls a Rust library once per volume through Java 25 FFM. With a full-height
+chunk this covers 98,304 block choices. Minecraft still unpacks and serializes
+the containers, checks the target sections, and performs the world writes.
+Terrain computation on the client and job placement on the server use the
+existing Java implementations.
+
+Install the JAR for your loader in place of the existing WorldgenAssist JAR.
+The Windows x86_64 build carries its DLL. The server logs
+`Rust terrain packing active on windows-x86_64` on first use. An unsupported
+platform or unavailable library uses Java. To compare with Java on the same JAR,
+set the server JVM argument `-Dworldgen_assist.rust_terrain=false` and restart.
+Remote assistance still requires the existing trusted complete-terrain profile.
+
+With a host Rust toolchain (Cargo and rustc on PATH) and the project's JDK,
+build the native archives from the repository root:
+
+```powershell
+.\gradlew.bat nativeJar testNativeTerrain
+.\gradlew.bat -p loaders/forge nativeJar
+.\gradlew.bat -p loaders/neoforge nativeJar
+```
+
+The build targets the host OS and architecture and uses a dependency-free Rust
+crate. Ordinary JARs build without Cargo. The Windows x64 build was tested on
+JDK 25.0.4 with Rust 1.100.1. Native JUnit covered uniform sections and palette
+width transitions at heights 16, 48 and 384, an invalid palette code, and
+applying a full-height chunk against the independent block-state oracle.
+
+The single-thread `benchmarkTerrainPacking` task measures uncached
+`CompleteTerrainSectionStates.prepare`, including FFM transfers and Minecraft
+container serialization. Use `-PrustTerrain=false` for Java. Sixteen generated
+384-block-high volumes use the same seed. Each JVM warms up for 8 batches
+and measures 9 batches of 256 chunks. In Java/Rust/Rust/Java order the JVM
+medians were 182.061 / 95.041 / 92.758 / 207.650 microseconds per chunk,
+or about 2.08x for this preparation step using the median of each pair.
+
+The local NeoForge fixture ran one client at view distance 4 on seed 8675309.
+All four assisted runs used the same native JAR, the overlap placement policy,
+and server verification. Each matched the remote-off reference at all 441
+required NOISE coordinates, with zero differences across every other shared
+coordinate. The workload marker to last required NOISE digest took 8.782 s
+(Rust), 11.184 s (Java), 9.349 s (Java), and 9.046 s (Rust). The corresponding
+counts of completed remote results after the marker were 6, 7, 6, and 3.
+Both Rust server runs loaded the bundled DLL. Queueing and the fixture's
+handoff also contribute to these times. FULL generation and client receipt
+were outside this measurement. Fabric and Forge passed packaging checks;
+the installed-game runtime for this build was exercised on NeoForge.
+
+## Beta.2-dev.1 complete-terrain placement
+
+The development build adds a server-side policy to the existing trusted complete-terrain
+profile. Set `WORLDGEN_ASSIST_REMOTE_TERRAIN_PLACEMENT=false` for a same-JAR control.
+With placement enabled, complete terrain defaults to overlap. An explicit
+`WORLDGEN_ASSIST_REMOTE_READY_SURFACE_ONLY=true` still selects the ready-only path.
+Use the existing complete-terrain install profile for all other settings.
+
+At actual TERRAIN demand, a validated cache hit is used immediately. Otherwise the
+server compares starting original terrain now with waiting up to an integer number of
+milliseconds for the owner's result. The model retains the latest 32 readiness or
+demand-timeout observations separately for fresh assignments and ahead work. For a
+pending assignment of age e, only observations R > e enter the comparison. A recorded
+demand timeout counts as unavailable for the candidate budgets, a conservative
+approximation for a censored latency. The cost of a sample is R-e+A on a timely
+response, or t+L on a miss with budget t. A is observed application wall time and L
+is observed original generation wall time at a comparable number of concurrent tracked
+local jobs. They include executor delay. A single scan of sorted observations checks
+the candidate completion times and the immediate local choice within the configured
+wait limit. One full-budget probe and one local probe per 32 decisions on each path
+keep estimates responsive. The cold start alternates these choices.
+
+For ahead admission, the server retains first observations for a bounded spatial sample
+of admitted hints, including hints already dispatched. It measures time from the hint
+to actual eligible terrain demand separately for load/stage, task center and task
+dependency hints. If the upper sample median return time after the estimated lead
+plus application would exceed a local completion, the candidate yields its dispatch
+slot. Periodic probes sample changes in client performance. This estimates a deadline
+from observed demand. Exact completion times of every sibling in a generation layer
+and total FULL throughput are outside the model. Owner and world invalidations discard
+the corresponding history. Scheduling observations grant no application authority.
+
+The 2026-12-02 local NeoForge comparison used one client, view distance 4, seed
+8675309, the same development JAR, server verification and authoritative biome
+input. All four assisted runs matched the remote-off reference at every one of
+441 required terrain digests. Marker to last required NOISE digest took 8.716
+and 9.683 seconds with placement, and 8.587 and 11.338 seconds with the previous
+policy. Both assisted policies used overlap. The fixture polls for the first
+successful remote application before forcing the rest of the region. These
+times include that handoff. They do not measure FULL, receipt or networked
+play on separate machines. The 19 focused JUnit cases passed on cached JUnit
+5.11.4. Fabric, Forge and NeoForge assembled with the pinned local game
+artifacts. The physical weak server could not be reached during this batch.
+
+### Java to Rust estimate
+
+On the same Windows host, JDK 25.0.4 measured 45.54 ns for a trained Java
+placement decision over a full 32-sample history and 8.70 ns for an FFM call
+to the platform C runtime's integer abs function. The latter is a scalar ABI
+proxy. It excludes marshalling scheduler state and executing a Rust kernel.
+Reusing warmed buffers, copying 96 KiB into native memory and 384 KiB out
+took 9.69 microseconds. A synthetic Java pass reordering 98,304 column-major
+codes into section order with local palette indexing took 73.23 microseconds.
+Measurements are median batch times over nine warmed rounds.
+
+For one native call per chunk, the estimated stage time in microseconds is
+73.23 / k + 9.70, where k is the assumed native compute speed relative to Java.
+At k=2 this gives 46.32 microseconds, about 37% less for this pass. If the
+pass accounts for 5% of actual critical-path time, the corresponding end-to-end
+time reduction would be about 1.8%. The break-even compute speed ratio is
+about 1.15. Real inputs, allocations, synchronization and cache contention can
+move this threshold. These projections use synthetic arrays and hot reused
+buffers. No Rust implementation or native binary was included in this build.
+
 ## Beta.1 exploration and saved world
 
 The completed gate recorded new NOISE generation and accepted peer terrain during

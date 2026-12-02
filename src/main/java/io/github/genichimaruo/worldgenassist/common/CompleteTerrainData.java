@@ -73,6 +73,7 @@ public final class CompleteTerrainData {
 	public int blockCount() { return choices.length; }
 	/** Order: (z * 16 + x) * height + (y - minY), matching density volumes. */
 	public int choice(int index) { return Byte.toUnsignedInt(choices[index]); }
+	NativeTerrainPacking.Packed packNative(int paletteSize) { return NativeTerrainPacking.pack(choices, paletteSize); }
 	public short[] surfaceHeights() { return surfaceHeights.clone(); }
 	public short[] floorHeights() { return floorHeights.clone(); }
 	public short[] postProcessing(int section) { return postProcessing[section].clone(); }

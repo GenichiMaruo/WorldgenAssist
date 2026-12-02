@@ -4,6 +4,7 @@ plugins {
 }
 
 group = 'io.github.genichimaruo'
+apply from: '../../gradle/terrain-native.gradle'
 base.archivesName = 'worldgen-assist-forge'
 java.toolchain.languageVersion = JavaLanguageVersion.of(25)
 java.withSourcesJar()
